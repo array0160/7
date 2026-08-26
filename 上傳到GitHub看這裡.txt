@@ -1,0 +1,27 @@
+BookOCR v5.7 Experimental
+
+修正兩件事：
+
+1. 整個框現在真的能移動
+   X / Y 位移獨立，不會靠改長度假裝移動。
+
+2. 上方圖片可以直接操作
+   不用先按下面 Column。
+   任一藍色欄位直接「按住拖」
+   = 自動選取 + 直接移動。
+
+黃色框內任意位置也能拖。
+左右白點改寬度，上下白點改長度。
+
+拖完不自動 OCR。
+確認後按「重新辨識選取欄」。
+
+更新：
+Code -> Add file -> Upload files
+-> 覆蓋新版
+-> Commit
+-> Actions 綠色
+-> Ctrl+F5
+
+新版：
+BookOCR · 自動版面 OCR v5.7 Experimental
