@@ -30,7 +30,7 @@ const REC_MODELS = {
 const DICT_URL =
   "https://cdn.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@main/ppocr/utils/dict/ppocrv5_dict.txt";
 
-const MODEL_CACHE = "bookocr-models-v5-7";
+const MODEL_CACHE = "bookocr-models-v5-8";
 const MAX_PAGE_SIDE = 2400;
 
 ort.env.wasm.numThreads = 1;
@@ -1582,6 +1582,11 @@ function drawOverlay(image, boxes, cols, canvas, side = null) {
     const minY = Math.min(...ys);
     const maxY = Math.max(...ys);
 
+    const corridorWidth = Math.max(
+      12,
+      Math.abs(polygon?.[1]?.x - polygon?.[0]?.x || c.width),
+    );
+
     hitboxes.push({
       x: minX - 8,
       y: minY - 8,
@@ -1591,6 +1596,9 @@ function drawOverlay(image, boxes, cols, canvas, side = null) {
       polygon,
       editHandles,
       centerX: (minX + maxX) / 2,
+      lineStart: topMid,
+      lineEnd: bottomMid,
+      selectionRadius: Math.max(13, Math.min(26, corridorWidth * 0.72)),
       deleteBox: {
         x: bx - 4,
         y: by - 4,
@@ -2199,29 +2207,76 @@ function restoreAllColumns() {
   );
 }
 
-function columnAtPoint(side, point) {
-  const hits = state.overlayHitboxes[side].filter((h) => {
-    if (h.polygon && pointInPolygon(point.x, point.y, h.polygon)) {
-      return true;
-    }
 
-    return (
-      point.x >= h.x &&
-      point.x <= h.x + h.width &&
-      point.y >= h.y &&
-      point.y <= h.y + h.height
-    );
-  });
+function pointToSegmentDistance(point, a, b) {
+  const vx = b.x - a.x;
+  const vy = b.y - a.y;
+  const wx = point.x - a.x;
+  const wy = point.y - a.y;
 
-  if (!hits.length) return null;
+  const vv = vx * vx + vy * vy;
+  if (vv <= 1e-9) {
+    return Math.hypot(point.x - a.x, point.y - a.y);
+  }
 
-  hits.sort(
-    (a, b) =>
-      Math.abs(point.x - a.centerX) -
-      Math.abs(point.x - b.centerX),
+  const t = clampNumber(
+    (wx * vx + wy * vy) / vv,
+    0,
+    1,
   );
 
-  return hits[0];
+  const px = a.x + t * vx;
+  const py = a.y + t * vy;
+  return Math.hypot(point.x - px, point.y - py);
+}
+
+function columnAtPoint(side, point) {
+  const candidates = state.overlayHitboxes[side]
+    .map((h) => {
+      const insidePolygon =
+        h.polygon &&
+        pointInPolygon(point.x, point.y, h.polygon);
+
+      const insideBox =
+        point.x >= h.x &&
+        point.x <= h.x + h.width &&
+        point.y >= h.y &&
+        point.y <= h.y + h.height;
+
+      const lineDistance =
+        h.lineStart && h.lineEnd
+          ? pointToSegmentDistance(point, h.lineStart, h.lineEnd)
+          : Math.abs(point.x - h.centerX);
+
+      const closeToLine =
+        lineDistance <= (h.selectionRadius || 16);
+
+      if (!insidePolygon && !insideBox && !closeToLine) {
+        return null;
+      }
+
+      return {
+        ...h,
+        lineDistance,
+        insidePolygon,
+      };
+    })
+    .filter(Boolean);
+
+  if (!candidates.length) return null;
+
+  // Nearest actual edited centerline wins.
+  // This is important when the yellow corridor overlaps a neighboring column.
+  candidates.sort((a, b) => {
+    if (Math.abs(a.lineDistance - b.lineDistance) > 0.5) {
+      return a.lineDistance - b.lineDistance;
+    }
+
+    // If distances are nearly equal, prefer the smaller / more specific corridor.
+    return a.width - b.width;
+  });
+
+  return candidates[0];
 }
 
 function updateOverlayHoverCursor(event, side) {
@@ -2232,8 +2287,8 @@ function updateOverlayHoverCursor(event, side) {
   canvas.style.cursor = "default";
 
   const point = canvasPointerPoint(event, canvas);
-
   const selected = selectedHitbox(side);
+
   if (selected?.editHandles) {
     const handle = selected.editHandles.find(
       (candidate) => circleContains(point, candidate),
@@ -2249,25 +2304,28 @@ function updateOverlayHoverCursor(event, side) {
       }
       return;
     }
-
-    if (
-      selected.polygon &&
-      pointInPolygon(point.x, point.y, selected.polygon)
-    ) {
-      canvas.style.cursor = "grab";
-      return;
-    }
   }
 
-  const hit = columnAtPoint(side, point);
-  canvas.style.cursor = hit ? "grab" : "default";
+  const nearest = columnAtPoint(side, point);
+
+  if (nearest) {
+    canvas.style.cursor = "grab";
+    return;
+  }
+
+  if (
+    selected?.polygon &&
+    pointInPolygon(point.x, point.y, selected.polygon)
+  ) {
+    canvas.style.cursor = "grab";
+  }
 }
 
 function handleOverlayPointerDown(event, side) {
   const canvas = event.currentTarget;
   const point = canvasPointerPoint(event, canvas);
 
-  // Delete X always wins.
+  // 1) Delete X always wins.
   const deleteHit = state.overlayHitboxes[side].find((h) => {
     const d = h.deleteBox;
     return (
@@ -2284,8 +2342,9 @@ function handleOverlayPointerDown(event, side) {
     return;
   }
 
-  // If selected: handles first, then anywhere inside yellow box = move.
   const selected = selectedHitbox(side);
+
+  // 2) Resize handles of the currently selected box have priority.
   if (selected?.editHandles) {
     const handle = selected.editHandles.find(
       (candidate) => circleContains(point, candidate),
@@ -2300,34 +2359,62 @@ function handleOverlayPointerDown(event, side) {
       );
       return;
     }
-
-    if (
-      selected.polygon &&
-      pointInPolygon(point.x, point.y, selected.polygon)
-    ) {
-      beginOverlayDrag(
-        event,
-        side,
-        "move",
-        selected.columnId,
-      );
-      return;
-    }
   }
 
-  // Any unselected text column can be grabbed in ONE gesture:
-  // pointer down selects it and immediately starts moving it.
-  const hit = columnAtPoint(side, point);
-  if (!hit) return;
+  // 3) Find the nearest ACTUAL column centerline before allowing the large
+  // selected yellow corridor to consume the click.
+  const nearest = columnAtPoint(side, point);
 
-  selectColumn(side, hit.columnId);
-  redrawOverlaySide(side);
+  if (
+    nearest &&
+    (!selected || nearest.columnId !== selected.columnId)
+  ) {
+    // Switch immediately on pointer-down. One click is enough.
+    selectColumn(side, nearest.columnId);
+    redrawOverlaySide(side);
+
+    // And keep the free-direct behavior: the same gesture can start moving it.
+    beginOverlayDrag(
+      event,
+      side,
+      "move",
+      nearest.columnId,
+    );
+    return;
+  }
+
+  // 4) If the nearest column is the selected one, or there is no other
+  // specific column under the pointer, anywhere inside the yellow polygon moves it.
+  if (
+    selected?.polygon &&
+    pointInPolygon(point.x, point.y, selected.polygon)
+  ) {
+    beginOverlayDrag(
+      event,
+      side,
+      "move",
+      selected.columnId,
+    );
+    return;
+  }
+
+  // 5) Fallback: grab whichever column is nearest.
+  if (!nearest) return;
+
+  if (
+    !state.selectedColumn ||
+    state.selectedColumn.side !== side ||
+    state.selectedColumn.columnId !== nearest.columnId
+  ) {
+    selectColumn(side, nearest.columnId);
+    redrawOverlaySide(side);
+  }
 
   beginOverlayDrag(
     event,
     side,
     "move",
-    hit.columnId,
+    nearest.columnId,
   );
 }
 

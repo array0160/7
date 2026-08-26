@@ -1,7 +1,7 @@
 {
-  "name": "bookocr-web-v5-7-free-direct-editor",
+  "name": "bookocr-web-v5-8-sensitive-selection",
   "private": true,
-  "version": "0.5.7",
+  "version": "0.5.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
